@@ -16,6 +16,17 @@ using QueryRequestHeader = Query.QueryRequestHeader;
 
 namespace Keyfactor.Extensions.CAPlugin.GlobalSign.Client;
 
+/// <summary>
+/// GlobalSign rejected a renewal with error -6102 (original order not renewable: wrong CN, not issued,
+/// already renewed or, as handled by the plugin, already reissued).
+/// </summary>
+public class GlobalSignRenewalRejectedException : Exception
+{
+    public GlobalSignRenewalRejectedException(string message) : base(message)
+    {
+    }
+}
+
 public class GlobalSignApiClient
 {
     private readonly GlobalSignCAConfig Config;
@@ -266,6 +277,147 @@ public class GlobalSignApiClient
 		};
     }
 
+    private const int RenewalRejectedErrorCode = 6102;
+    private const int MaxReissueHops = 25;
+    private const int MaxReissueCandidates = 100;
+
+    /// <summary>
+    /// Looks for a reissue of the given order and returns the latest issued order in the reissue chain,
+    /// or null if the order has no issued reissue.
+    /// GlobalSign only records the child-to-parent link (OrderInfo.OriginalOrderIDForReIssue), so this lists the
+    /// orders for the same common name placed since the original and walks the links forward. It is intended for the
+    /// rare case where a renewal was rejected (-6102) and should not be called on the normal path.
+    /// </summary>
+    public async Task<string?> FindLatestReissueOrderId(string orderId)
+    {
+        Logger.MethodEntry();
+        var original = await GetOrderDetailById(orderId);
+        var fqdn = original.CertificateInfo?.CommonName;
+        if (string.IsNullOrWhiteSpace(fqdn)) fqdn = original.OrderInfo?.DomainName;
+        if (string.IsNullOrWhiteSpace(fqdn))
+        {
+            Logger.LogWarning($"Unable to determine the common name of order {orderId}; cannot search for reissues.");
+            return null;
+        }
+
+        // A reissue can only exist on or after the original's order date.
+        var from = ParseGsDate(original.OrderInfo?.OrderDate) ?? DateTime.UtcNow.AddYears(-3);
+        var to = DateTime.UtcNow;
+        Logger.LogDebug($"Searching for reissues of order {orderId} (CN {fqdn}) between {from:u} and {to:u}");
+
+        var request = new QbV1GetCertificateOrdersRequest
+        {
+            QueryRequestHeader = new QueryRequestHeader { AuthToken = Config.GetQueryAuthToken() },
+            FQDN = fqdn,
+            FromDate = from.ToString(Config.DateFormatString, DateTimeFormatInfo.InvariantInfo),
+            ToDate = to.ToString(Config.DateFormatString, DateTimeFormatInfo.InvariantInfo)
+        };
+        var listResponse = (await QueryService.GetCertificateOrdersAsync(new GetCertificateOrders(request))).Response;
+        if (listResponse.QueryResponseHeader.SuccessCode != 0)
+        {
+            var errors = string.Join("; ",
+                listResponse.QueryResponseHeader.Errors?.Select(e => $"{e.ErrorCode}|{e.ErrorField}|{e.ErrorMessage}")
+                ?? Array.Empty<string>());
+            throw new Exception($"Unable to list GlobalSign orders for {fqdn}: {errors}");
+        }
+
+        var candidateIds = (listResponse.SearchOrderDetails ?? Array.Empty<SearchOrderDetail>())
+            .Select(o => o.OrderID)
+            .Where(id => !string.IsNullOrWhiteSpace(id) && !string.Equals(id, orderId, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        Logger.LogDebug($"Found {candidateIds.Count} other order(s) for {fqdn} to check");
+        if (candidateIds.Count > MaxReissueCandidates)
+        {
+            Logger.LogWarning(
+                $"More than {MaxReissueCandidates} orders found for {fqdn}; only the first {MaxReissueCandidates} will be checked.");
+            candidateIds = candidateIds.Take(MaxReissueCandidates).ToList();
+        }
+
+        // Index the candidates by the order they were reissued from.
+        var childrenByParent = new Dictionary<string, List<OrderDetail>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var candidateId in candidateIds)
+        {
+            var detail = await GetOrderDetailById(candidateId);
+            var info = detail.OrderInfo;
+            Logger.LogTrace(
+                $"Order {candidateId}: OriginalOrderIDForReIssue='{info?.OriginalOrderIDForReIssue}', OriginalOrderIDForRenewal='{info?.OriginalOrderIDForRenewal}', Status='{detail.CertificateInfo?.CertificateStatus}'");
+
+            var parentId = info?.OriginalOrderIDForReIssue;
+            if (string.IsNullOrWhiteSpace(parentId)) continue;
+
+            if (!childrenByParent.TryGetValue(parentId, out var siblings))
+                childrenByParent[parentId] = siblings = new List<OrderDetail>();
+            siblings.Add(detail);
+        }
+
+        // Walk forward from the original: A -> B -> C ...
+        var currentId = orderId;
+        var hops = 0;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { orderId };
+        while (hops < MaxReissueHops && childrenByParent.TryGetValue(currentId, out var children))
+        {
+            // Only an issued order can be a renewal target. Prefer the newest if there are several.
+            var next = children
+                .Where(c => IsIssued(c.CertificateInfo?.CertificateStatus))
+                .OrderByDescending(c => ParseGsDate(c.OrderInfo?.OrderDate) ?? DateTime.MinValue)
+                .FirstOrDefault();
+            var nextId = next?.OrderInfo?.OrderId;
+            if (string.IsNullOrWhiteSpace(nextId)) break;
+
+            if (!visited.Add(nextId))
+            {
+                Logger.LogWarning($"Cycle detected in reissue chain at order {nextId}. Stopping.");
+                break;
+            }
+
+            Logger.LogDebug($"Order {currentId} was reissued as order {nextId}");
+            currentId = nextId;
+            hops++;
+        }
+
+        Logger.MethodExit();
+        return hops == 0 ? null : currentId;
+    }
+
+    private async Task<OrderDetail> GetOrderDetailById(string orderId)
+    {
+        var request = new QbV1GetOrderByOrderIdRequest
+        {
+            QueryRequestHeader = new QueryRequestHeader { AuthToken = Config.GetQueryAuthToken() },
+            OrderID = orderId,
+            OrderQueryOption = new OrderQueryOption
+            {
+                ReturnOrderOption = "true",
+                ReturnCertificateInfo = "true"
+            }
+        };
+
+        var response = (await QueryService.GetOrderByOrderIDAsync(new GetOrderByOrderID(request))).Response;
+        if (response.OrderResponseHeader.SuccessCode != 0 || response.OrderDetail == null)
+        {
+            var errors = string.Join("; ",
+                response.OrderResponseHeader.Errors?.Select(e => $"{e.ErrorCode}|{e.ErrorField}|{e.ErrorMessage}")
+                ?? Array.Empty<string>());
+            throw new Exception($"Unable to retrieve GlobalSign order {orderId}: {errors}");
+        }
+
+        return response.OrderDetail;
+    }
+
+    private static bool IsIssued(string? certificateStatus)
+    {
+        return Enum.TryParse<GlobalSignOrderStatus>(certificateStatus, out var status)
+               && status == GlobalSignOrderStatus.Issued;
+    }
+
+    private static DateTime? ParseGsDate(string? value)
+    {
+        return DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var d)
+            ? d
+            : null;
+    }
+
     public async Task<List<GetDomainsDomainDetail>> GetDomains()
     {
         Logger.MethodEntry();
@@ -324,6 +476,48 @@ public class GlobalSignApiClient
         Logger.LogError(gsError.DetailedMessage);
         throw new Exception(gsError.Message);
     }
+
+	public async Task<string> RenewDomain(GlobalSignRenewDomainRequest request)
+	{
+		Logger.MethodEntry();
+		var rawRequest = request.Request;
+		Logger.LogTrace($"Renew Domain request details:");
+		Logger.LogTrace($"Profile ID: {rawRequest.MSSLProfileID}");
+		Logger.LogTrace($"Domain ID: {rawRequest.DomainID}");
+		var responsewrapper = await OrderService.RenewalDomainAsync(new RenewalDomain(rawRequest));
+		var response = responsewrapper.Response;
+		if (response.OrderResponseHeader.SuccessCode == 0)
+		{
+			Logger.LogDebug("Renewal domain request successfully submitted");
+			Logger.MethodExit();
+			return response.DnsTXT;
+		}
+		var errorCode = int.Parse(response.OrderResponseHeader.Errors[0].ErrorCode);
+		var err = GlobalSignErrorIndex.GetGlobalSignError(errorCode);
+		Logger.MethodExit();
+		throw new Exception($"Error while attempting to renew domain: {err.DetailedMessage}");
+	}
+
+	public async Task<bool> VerifyDomain(GlobalSignVerifyDomainRequest request)
+	{
+		Logger.MethodEntry();
+		var rawRequest = request.Request;
+		Logger.LogTrace($"Verify Domain request details:");
+		Logger.LogTrace($"Domain Name: {rawRequest.TagLocation}");
+		Logger.LogTrace($"Domain ID: {rawRequest.DomainID}");
+		var responsewrapper = await OrderService.VerifyMsslDomainAsync(new VerifyMsslDomain(rawRequest));
+		var response = responsewrapper.Response;
+		if (response.OrderResponseHeader.SuccessCode == 0)
+		{
+			Logger.LogDebug("Verify domain request successful");
+			Logger.MethodExit();
+			return true;
+		}
+		var errorCode = int.Parse(response.OrderResponseHeader.Errors[0].ErrorCode);
+		var err = GlobalSignErrorIndex.GetGlobalSignError(errorCode);
+		Logger.MethodExit();
+		throw new Exception($"Error while attempting to verify domain: {err.DetailedMessage}");
+	}
 
     public async Task<EnrollmentResult> Enroll(GlobalSignEnrollRequest enrollRequest)
     {
@@ -443,6 +637,11 @@ public class GlobalSignApiClient
 
         foreach (var e in response.OrderResponseHeader.Errors)
             Logger.LogError($"{e.ErrorCode}|{e.ErrorField}|{e.ErrorMessage}");
+
+        // -6102: GlobalSign refused to renew the target order. One cause is that the order was reissued and the
+        // reissued order is the one that must be renewed. Let the caller decide whether to look for it.
+        if (Math.Abs(errorCode) == RenewalRejectedErrorCode)
+            throw new GlobalSignRenewalRejectedException($"Enrollment failed. {err.DetailedMessage}");
 
         return new EnrollmentResult
         {
