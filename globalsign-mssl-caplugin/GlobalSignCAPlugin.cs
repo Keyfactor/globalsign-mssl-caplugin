@@ -409,11 +409,6 @@ public class GlobalSignCAPlugin : IAnyCAPlugin
 						Logger.LogTrace(sb.ToString());
 					}
 				}
-				else
-				{
-					sb.AppendLine("No MSSLProfileID provided, unable to determine correct domain");
-					Logger.LogTrace(sb.ToString());
-				}
 			}
 
 
@@ -547,7 +542,37 @@ public class GlobalSignCAPlugin : IAnyCAPlugin
                             RenewalTargetOrderId = order_id,
                             SANs = sanList
                         };
-                        return await apiClient.Renew(renewRequest);
+                        try
+                        {
+                            return await apiClient.Renew(renewRequest);
+                        }
+                        catch (GlobalSignRenewalRejectedException ex)
+                        {
+                            // -6102. The order may have been reissued since it was enrolled; GlobalSign then only
+                            // allows renewing the latest (reissued) order. Look for it and retry once.
+                            Logger.LogWarning(
+                                $"Renewal of order {order_id} was rejected by GlobalSign ({ex.Message}). Checking whether it has been reissued.");
+                            string? reissuedOrderId = null;
+                            try
+                            {
+                                reissuedOrderId = await apiClient.FindLatestReissueOrderId(order_id);
+                            }
+                            catch (Exception lookupEx)
+                            {
+                                Logger.LogWarning($"Unable to look up reissues of order {order_id}: {lookupEx.Message}");
+                            }
+
+                            if (string.IsNullOrEmpty(reissuedOrderId))
+                            {
+                                Logger.LogInformation($"No issued reissue found for order {order_id}; returning the original renewal error.");
+                                throw;
+                            }
+
+                            Logger.LogInformation(
+                                $"Order {order_id} was reissued as order {reissuedOrderId}. Retrying the renewal against {reissuedOrderId}.");
+                            renewRequest.RenewalTargetOrderId = reissuedOrderId;
+                            return await apiClient.Renew(renewRequest);
+                        }
                     }
 
                     Logger.LogDebug($"Issuing certificate reissue request for cert with request ID {order_id}");
